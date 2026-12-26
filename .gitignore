@@ -1,0 +1,17 @@
+# Local environment & signing
+local.properties
+*.keystore
+*.jks
+
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+.cxx/
+captures/
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

@@ -540,6 +540,8 @@ class ProtectedAppsActivity : Activity() {
             try {
                 thumbDrawable = buildSwitchThumb()
                 trackDrawable = buildSwitchTrack()
+                switchMinWidth = dp(48)
+                minimumWidth = dp(48)
                 showText = false
                 splitTrack = false
             } catch (_: Throwable) {

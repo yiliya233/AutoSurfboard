@@ -35,6 +35,7 @@ class StopControlReceiver : BroadcastReceiver() {
         const val EXTRA_USE_ROOT_STOP = "use_root_stop"
         const val EXTRA_DELAY_MS = "delay_ms"
         const val EXTRA_STOP_URI = "stop_uri"
+        const val EXTRA_START_URI = "start_uri"
 
         private val lock = Any()
         private val foregroundPackages = mutableSetOf<String>()
@@ -77,6 +78,7 @@ class StopControlReceiver : BroadcastReceiver() {
         private fun executeStopAsync(
             appContext: Context,
             stopUri: String,
+            startUri: String,
             useRoot: Boolean,
             pkg: String,
             toFinish: PendingResult?
@@ -84,12 +86,39 @@ class StopControlReceiver : BroadcastReceiver() {
             Thread {
                 try {
                     if (useRoot) {
+                        // Pre-stop verification: abort if the top app is actually a scoped/foreground app
+                        val topPkg = SurfboardController.getTopResumedPackageViaRoot()
+                        val stillManaged = synchronized(lock) {
+                            foregroundPackages.isNotEmpty() ||
+                                (topPkg != null && (topPkg in foregroundPackages || topPkg in KillSwitchManager.getLsposedScope(appContext)))
+                        }
+                        if (stillManaged) {
+                            synchronized(lock) {
+                                writeStartedByUs(appContext, true)
+                            }
+                            recordLastStopEvent(
+                                appContext,
+                                "${formatNow()} 已取消关闭（顶层仍是受管应用: ${topPkg ?: "foreground"}）"
+                            )
+                            return@Thread
+                        }
+
                         val (ok, detail) = SurfboardController.stopSurfboardViaRoot(stopUri)
                         if (ok) {
                             recordLastStopEvent(appContext, "${formatNow()} Root 关闭完成: $detail ($pkg)")
                         } else {
                             SurfboardController.stopSurfboard(appContext, stopUri)
                             recordLastStopEvent(appContext, "${formatNow()} Root 关闭失败: $detail ($pkg)")
+                        }
+
+                        // Post-stop recovery: if a scoped app entered foreground while stopping, immediately reopen VPN
+                        val reopenedDuringStop = synchronized(lock) { foregroundPackages.isNotEmpty() }
+                        if (reopenedDuringStop) {
+                            synchronized(lock) {
+                                writeStartedByUs(appContext, true)
+                            }
+                            SurfboardController.startSurfboardViaRoot(startUri)
+                            recordLastStopEvent(appContext, "${formatNow()} 关闭瞬间检测到新前台，已自动重开 VPN")
                         }
                     } else {
                         val ok = SurfboardController.stopSurfboard(appContext, stopUri)
@@ -112,12 +141,14 @@ class StopControlReceiver : BroadcastReceiver() {
         private fun buildStopPendingIntent(
             context: Context,
             stopUri: String,
+            startUri: String,
             useRoot: Boolean,
             pkg: String
         ): PendingIntent {
             val intent = Intent(context, StopControlReceiver::class.java).apply {
                 action = ACTION_EXECUTE_STOP
                 putExtra(EXTRA_STOP_URI, stopUri)
+                putExtra(EXTRA_START_URI, startUri)
                 putExtra(EXTRA_USE_ROOT_STOP, useRoot)
                 putExtra(EXTRA_PACKAGE, pkg)
             }
@@ -129,7 +160,8 @@ class StopControlReceiver : BroadcastReceiver() {
             )
         }
 
-        private fun cancelPendingStopLocked(context: Context) {
+        private fun cancelPendingStopLocked(context: Context): Boolean {
+            val hadRunnable = pendingRunnable != null
             pendingRunnable?.let {
                 mainHandler.removeCallbacks(it)
                 pendingRunnable = null
@@ -146,6 +178,7 @@ class StopControlReceiver : BroadcastReceiver() {
                 val pi = buildStopPendingIntent(
                     context,
                     ModuleConfig.DEFAULT_STOP_URI,
+                    ModuleConfig.DEFAULT_START_URI,
                     ModuleConfig.DEFAULT_USE_ROOT_STOP,
                     ""
                 )
@@ -153,6 +186,7 @@ class StopControlReceiver : BroadcastReceiver() {
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed to cancel pending alarm: ${t.message}")
             }
+            return hadRunnable
         }
     }
 
@@ -160,6 +194,7 @@ class StopControlReceiver : BroadcastReceiver() {
         appContext: Context,
         pkg: String,
         stopUri: String,
+        startUri: String,
         useRoot: Boolean,
         onlyStopIfStartedByUs: Boolean,
         isStartedByUs: Boolean,
@@ -184,19 +219,22 @@ class StopControlReceiver : BroadcastReceiver() {
             pendingResult = result
             val runnable = Runnable {
                 val shouldStop: Boolean
+                val activeSnapshot: String
                 val toFinish: PendingResult?
                 synchronized(lock) {
                     pendingRunnable = null
                     toFinish = pendingResult
                     pendingResult = null
                     shouldStop = foregroundPackages.isEmpty()
+                    activeSnapshot = foregroundPackages.joinToString(",")
                     if (shouldStop) {
                         writeStartedByUs(appContext, false)
                     }
                 }
                 if (shouldStop) {
-                    executeStopAsync(appContext, stopUri, useRoot, pkg, toFinish)
+                    executeStopAsync(appContext, stopUri, startUri, useRoot, pkg, toFinish)
                 } else {
+                    recordLastStopEvent(appContext, "${formatNow()} 已取消关闭（仍有前台: $activeSnapshot）")
                     try {
                         toFinish?.finish()
                     } catch (_: Throwable) {
@@ -209,7 +247,7 @@ class StopControlReceiver : BroadcastReceiver() {
         } else {
             try {
                 val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-                val pi = buildStopPendingIntent(appContext, stopUri, useRoot, pkg)
+                val pi = buildStopPendingIntent(appContext, stopUri, startUri, useRoot, pkg)
                 val triggerAt = SystemClock.elapsedRealtime() + delayMs
                 alarmManager?.setAndAllowWhileIdle(
                     AlarmManager.ELAPSED_REALTIME_WAKEUP,
@@ -274,13 +312,18 @@ class StopControlReceiver : BroadcastReceiver() {
             ACTION_APP_FOREGROUND -> {
                 val pkg = intent.getStringExtra(EXTRA_PACKAGE) ?: return
                 val startedFlag = intent.getBooleanExtra(EXTRA_STARTED_BY_US, false)
-                val persisted = synchronized(lock) {
+                val cancelled: Boolean
+                val persisted: Boolean
+                synchronized(lock) {
                     foregroundPackages.add(pkg)
                     if (startedFlag) {
                         writeStartedByUs(appContext, true)
                     }
-                    cancelPendingStopLocked(appContext)
-                    readStartedByUs(appContext)
+                    cancelled = cancelPendingStopLocked(appContext)
+                    persisted = readStartedByUs(appContext)
+                }
+                if (cancelled) {
+                    recordLastStopEvent(appContext, "${formatNow()} 已取消关闭（$pkg 进入前台）")
                 }
                 if (KillSwitchManager.addDiscoveredPackage(appContext, pkg) && KillSwitchManager.isEnabled(appContext)) {
                     val result = goAsync()
@@ -295,7 +338,7 @@ class StopControlReceiver : BroadcastReceiver() {
                         }
                     }.start()
                 }
-                Log.i(TAG, "Foreground: $pkg (active=${foregroundPackages.size}, startedByUs=$persisted)")
+                Log.i(TAG, "Foreground: $pkg (cancelled=$cancelled, active=${foregroundPackages.size}, startedByUs=$persisted)")
             }
 
             ACTION_APP_BACKGROUND -> {
@@ -317,6 +360,10 @@ class StopControlReceiver : BroadcastReceiver() {
                     ?.trim()
                     ?.ifEmpty { ModuleConfig.DEFAULT_STOP_URI }
                     ?: ModuleConfig.DEFAULT_STOP_URI
+                val startUri = intent.getStringExtra(EXTRA_START_URI)
+                    ?.trim()
+                    ?.ifEmpty { ModuleConfig.DEFAULT_START_URI }
+                    ?: ModuleConfig.DEFAULT_START_URI
 
                 val needsStaleCheck = synchronized(lock) {
                     foregroundPackages.remove(pkg)
@@ -336,6 +383,7 @@ class StopControlReceiver : BroadcastReceiver() {
                             appContext = appContext,
                             pkg = pkg,
                             stopUri = stopUri,
+                            startUri = startUri,
                             useRoot = useRoot,
                             onlyStopIfStartedByUs = onlyStopIfStartedByUs,
                             isStartedByUs = isStartedByUs,
@@ -364,6 +412,7 @@ class StopControlReceiver : BroadcastReceiver() {
                                     appContext = appContext,
                                     pkg = pkg,
                                     stopUri = stopUri,
+                                    startUri = startUri,
                                     useRoot = useRoot,
                                     onlyStopIfStartedByUs = onlyStopIfStartedByUs,
                                     isStartedByUs = isStartedByUs,
@@ -390,6 +439,10 @@ class StopControlReceiver : BroadcastReceiver() {
                     ?.trim()
                     ?.ifEmpty { ModuleConfig.DEFAULT_STOP_URI }
                     ?: ModuleConfig.DEFAULT_STOP_URI
+                val startUri = intent.getStringExtra(EXTRA_START_URI)
+                    ?.trim()
+                    ?.ifEmpty { ModuleConfig.DEFAULT_START_URI }
+                    ?: ModuleConfig.DEFAULT_START_URI
                 val useRoot = intent.getBooleanExtra(
                     EXTRA_USE_ROOT_STOP,
                     ModuleConfig.DEFAULT_USE_ROOT_STOP
@@ -405,7 +458,7 @@ class StopControlReceiver : BroadcastReceiver() {
                 }
                 if (shouldStop) {
                     val result = goAsync()
-                    executeStopAsync(appContext, stopUri, useRoot, pkg, result)
+                    executeStopAsync(appContext, stopUri, startUri, useRoot, pkg, result)
                 }
             }
         }

@@ -101,8 +101,23 @@ object SurfboardController {
         }
     }
 
+    fun startSurfboardViaRoot(
+        uriString: String,
+        logger: ((String) -> Unit)? = null
+    ): Pair<Boolean, String> {
+        return runAmStartViaRoot(uriString, "start", logger)
+    }
+
     fun stopSurfboardViaRoot(
         uriString: String,
+        logger: ((String) -> Unit)? = null
+    ): Pair<Boolean, String> {
+        return runAmStartViaRoot(uriString, "stop", logger)
+    }
+
+    private fun runAmStartViaRoot(
+        uriString: String,
+        actionLabel: String,
         logger: ((String) -> Unit)? = null
     ): Pair<Boolean, String> {
         val safeUri = uriString
@@ -134,7 +149,7 @@ object SurfboardController {
             if (!finished) {
                 process.destroyForcibly()
                 readerThread.join(500)
-                val msg = "Root stop timed out (5s)"
+                val msg = "Root $actionLabel timed out (5s)"
                 Log.e(TAG, msg)
                 logger?.invoke(msg)
                 return false to "执行超时 (5s)"
@@ -144,14 +159,14 @@ object SurfboardController {
             val exitCode = process.exitValue()
             val ok = exitCode == 0 && !output.contains("Error:", ignoreCase = true)
             val detail = if (output.isNotEmpty()) output else "exit=$exitCode"
-            val logMsg = "Root stop ($safeUri): ok=$ok, detail=$detail"
+            val logMsg = "Root $actionLabel ($safeUri): ok=$ok, detail=$detail"
             Log.i(TAG, logMsg)
             logger?.invoke(logMsg)
             ok to detail
         } catch (t: Throwable) {
             val detail = "${t.javaClass.simpleName}: ${t.message}"
-            Log.e(TAG, "Root stop exception: $detail")
-            logger?.invoke("Root stop exception: $detail")
+            Log.e(TAG, "Root $actionLabel exception: $detail")
+            logger?.invoke("Root $actionLabel exception: $detail")
             false to detail
         } finally {
             try {
@@ -162,7 +177,13 @@ object SurfboardController {
     }
 
     fun getTopResumedPackageViaRoot(): String? {
-        val cmd = "dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity:' | head -n 2"
+        val cmd = """
+            LINE=${'$'}(dumpsys activity activities | grep -m 1 'topResumedActivity=')
+            if [ -z "${'$'}LINE" ]; then
+                LINE=${'$'}(dumpsys activity activities | grep -m 1 'mResumedActivity:')
+            fi
+            echo "${'$'}LINE"
+        """.trimIndent()
         var process: Process? = null
         return try {
             process = ProcessBuilder("su", "-c", cmd)

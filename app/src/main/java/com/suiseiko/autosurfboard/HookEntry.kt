@@ -187,6 +187,7 @@ class HookEntry : IXposedHookLoadPackage {
                 sendControlBroadcast(activity.applicationContext, StopControlReceiver.ACTION_APP_BACKGROUND, pkg) {
                     putExtra(StopControlReceiver.EXTRA_DELAY_MS, effectiveDelayMs)
                     putExtra(StopControlReceiver.EXTRA_STOP_URI, config.stopUri)
+                    putExtra(StopControlReceiver.EXTRA_START_URI, config.startUri)
                     putExtra(StopControlReceiver.EXTRA_ONLY_STOP_IF_STARTED_BY_US, config.onlyStopIfStartedByUs)
                     putExtra(StopControlReceiver.EXTRA_USE_ROOT_STOP, config.useRootStop)
                     putExtra(StopControlReceiver.EXTRA_STARTED_BY_US, VpnGate.startedByUs.get())
